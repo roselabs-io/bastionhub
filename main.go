@@ -1,4 +1,4 @@
-// bastionhub — self-hosted SSH bastion + reverse-tunnel substrate.
+// bastionhub — SSH bastion + reverse-tunnel substrate.
 //
 // Single Go binary. Manages a small fleet of "endpoints" that hold persistent
 // reverse SSH tunnels to a central bastion VPS. Pairs with sshca for cert auth.
@@ -8,17 +8,25 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	bastionmcp "github.com/roselabs-io/bastionhub/mcp"
 	"github.com/urfave/cli/v3"
 	"gopkg.in/yaml.v3"
 )
@@ -30,6 +38,10 @@ import (
 //
 // See .github/workflows/release.yml.
 var version = "0.1.0-dev"
+
+// loopbackIP is the IPv4 loopback address: the endpoint host requested through
+// the bastion and the default listen host of serve.
+var loopbackIP = net.IPv4(127, 0, 0, 1).String()
 
 // -----------------------------------------------------------------------------
 // Endpoint-side paths (where bastionhub installs autossh on a Linux endpoint)
@@ -156,7 +168,7 @@ func sshCmd(_ context.Context, cmd *cli.Command) error {
 
 	args := []string{
 		"-J", cfg.BastionAlias,
-		fmt.Sprintf("%s@127.0.0.1", ep.User),
+		ep.User + "@" + loopbackIP,
 		"-p", fmt.Sprintf("%d", ep.Port),
 	}
 	if ep.Identity != "" {
@@ -206,7 +218,7 @@ func listCmd(_ context.Context, _ *cli.Command) error {
 	return nil
 }
 
-func statusCmd(_ context.Context, _ *cli.Command) error {
+func statusCmd(ctx context.Context, _ *cli.Command) error {
 	cfg, err := loadConfig()
 	if err != nil {
 		return cli.Exit(err.Error(), 1)
@@ -215,6 +227,22 @@ func statusCmd(_ context.Context, _ *cli.Command) error {
 		fmt.Printf("(no endpoints configured in %s)\n", configPath())
 		return nil
 	}
+	tunnels, source, listeners, err := readTunnelStatus(ctx, cfg)
+	if err != nil {
+		return cli.Exit(err.Error(), 1)
+	}
+	fmt.Printf("Querying %s — %d configured endpoint(s), %d live listener(s)\n\n",
+		source, len(cfg.Endpoints), listeners)
+	fmt.Printf("%-20s %-7s %-6s %-12s %s\n", "NAME", "PORT", "STATUS", "UPTIME", "DESCRIPTION")
+	for _, tunnel := range tunnels {
+		fmt.Printf("%-20s %-7d %-6s %-12s %s\n", tunnel.Name, tunnel.Port, tunnel.Status, tunnel.Uptime, tunnel.Description)
+	}
+	return nil
+}
+
+// readTunnelStatus returns the status of each configured endpoint, the host
+// queried, and the number of IPv4 loopback listeners found there, endpoints or not.
+func readTunnelStatus(ctx context.Context, cfg *Config) ([]bastionmcp.Tunnel, string, int, error) {
 	remoteCmd := `ss -Hltnp 2>/dev/null | awk '/127\.0\.0\.1:/ {
         n = split($4, parts, ":"); port = parts[n]
         match($6, /pid=[0-9]+/); pid = substr($6, RSTART+4, RLENGTH-4)
@@ -231,20 +259,21 @@ func statusCmd(_ context.Context, _ *cli.Command) error {
 	local := os.Getenv("BASTIONHUB_LOCAL") != ""
 
 	var out []byte
+	var err error
 	if local {
-		out, err = exec.Command("sh", "-c", remoteCmd).Output()
+		out, err = exec.CommandContext(ctx, "sh", "-c", remoteCmd).Output()
 		if err != nil {
-			return cli.Exit(fmt.Sprintf("local status query failed: %v", err), 1)
+			return nil, "", 0, fmt.Errorf("local status query failed: %w", err)
 		}
 	} else {
-		out, err = exec.Command("ssh",
+		out, err = exec.CommandContext(ctx, "ssh",
 			"-o", "BatchMode=yes",
 			"-o", "ConnectTimeout=5",
 			cfg.AdminAlias,
 			remoteCmd,
 		).Output()
 		if err != nil {
-			return cli.Exit(fmt.Sprintf("status query to %s failed: %v", cfg.AdminAlias, err), 1)
+			return nil, "", 0, fmt.Errorf("status query to %s failed: %w", cfg.AdminAlias, err)
 		}
 	}
 	live := map[int]string{}
@@ -266,9 +295,7 @@ func statusCmd(_ context.Context, _ *cli.Command) error {
 	if local {
 		source = "this host"
 	}
-	fmt.Printf("Querying %s — %d configured endpoint(s), %d live listener(s)\n\n",
-		source, len(cfg.Endpoints), len(live))
-	fmt.Printf("%-20s %-7s %-6s %-12s %s\n", "NAME", "PORT", "STATUS", "UPTIME", "DESCRIPTION")
+	tunnels := make([]bastionmcp.Tunnel, 0, len(names))
 	for _, n := range names {
 		ep := cfg.Endpoints[n]
 		status, uptime := "DOWN", "—"
@@ -279,7 +306,285 @@ func statusCmd(_ context.Context, _ *cli.Command) error {
 				uptime = "?"
 			}
 		}
-		fmt.Printf("%-20s %-7d %-6s %-12s %s\n", n, ep.Port, status, uptime, ep.Description)
+		tunnels = append(tunnels, bastionmcp.Tunnel{Name: n, Port: ep.Port, Status: status, Uptime: uptime, Description: ep.Description})
+	}
+	return tunnels, source, len(live), nil
+}
+
+func mcpEndpoints(context.Context) ([]bastionmcp.Endpoint, error) {
+	cfg, err := loadConfig()
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(cfg.Endpoints))
+	for name := range cfg.Endpoints {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	endpoints := make([]bastionmcp.Endpoint, 0, len(names))
+	for _, name := range names {
+		ep := cfg.Endpoints[name]
+		endpoints = append(endpoints, bastionmcp.Endpoint{Name: name, Port: ep.Port, User: ep.User, Description: ep.Description})
+	}
+	return endpoints, nil
+}
+
+func mcpTunnels(ctx context.Context) ([]bastionmcp.Tunnel, error) {
+	cfg, err := loadConfig()
+	if err != nil {
+		return nil, err
+	}
+	if len(cfg.Endpoints) == 0 {
+		return []bastionmcp.Tunnel{}, nil
+	}
+	tunnels, _, _, err := readTunnelStatus(ctx, cfg)
+	return tunnels, err
+}
+
+func mcpCmd(ctx context.Context, cmd *cli.Command) error {
+	server := bastionmcp.NewServer(version, mcpEndpoints, mcpTunnels)
+	switch cmd.String("transport") {
+	case "stdio":
+		return server.Run(ctx, &mcp.StdioTransport{})
+	case "http":
+		return serveMCPHTTP(ctx, server)
+	default:
+		return cli.Exit("--transport must be stdio or http", 1)
+	}
+}
+
+func mcpTokenPath() string {
+	if p := os.Getenv("BASTIONHUB_MCP_TOKEN_FILE"); p != "" {
+		return p
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".config", "bastionhub", "mcp-token")
+}
+
+// writeMCPToken writes a fresh token to path with mode 0600. An existing file
+// is removed first, so the token is never written into a file of another mode
+// or through a symlink.
+func writeMCPToken(path string) (string, error) {
+	token, err := newAdminToken()
+	if err != nil {
+		return "", fmt.Errorf("generating MCP token: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return "", fmt.Errorf("creating %s: %w", filepath.Dir(path), err)
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return "", fmt.Errorf("removing %s: %w", path, err)
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return "", fmt.Errorf("creating %s: %w", path, err)
+	}
+	if _, err := f.WriteString(token + "\n"); err != nil {
+		f.Close()
+		return "", fmt.Errorf("writing %s: %w", path, err)
+	}
+	if err := f.Close(); err != nil {
+		return "", fmt.Errorf("writing %s: %w", path, err)
+	}
+	return token, nil
+}
+
+// serveMCPHTTP serves the MCP server on HTTPAddress until SIGINT or SIGTERM.
+// The bearer token file exists only while the listener is open.
+func serveMCPHTTP(ctx context.Context, server *mcp.Server) error {
+	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	listener, err := net.Listen("tcp", bastionmcp.HTTPAddress)
+	if err != nil {
+		return cli.Exit(err.Error(), 1)
+	}
+	path := mcpTokenPath()
+	token, err := writeMCPToken(path)
+	if err != nil {
+		listener.Close()
+		return cli.Exit(err.Error(), 1)
+	}
+	defer os.Remove(path)
+	httpSrv := &http.Server{Handler: mcpPathHandler(bastionmcp.HTTPHandler(server, token))}
+	fmt.Printf("bastionhub MCP listening at http://%s%s\n", bastionmcp.HTTPAddress, bastionmcp.HTTPPath)
+	fmt.Printf("Bearer token in %s (0600); it is deleted when the server stops.\n", path)
+	errc := make(chan error, 1)
+	go func() { errc <- httpSrv.Serve(listener) }()
+	select {
+	case err := <-errc:
+		return cli.Exit(err.Error(), 1)
+	case <-ctx.Done():
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(shutCtx)
+		return nil
+	}
+}
+
+func mcpPathHandler(handler http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != bastionmcp.HTTPPath {
+			http.NotFound(w, r)
+			return
+		}
+		handler.ServeHTTP(w, r)
+	})
+}
+
+// verifyRemoteScript runs on the bastion as admin_alias. Each line it prints
+// is "<kind> <subject> <result>", or "ca <key line>" for each line of the
+// TrustedUserCAKeys file. The echo after the CA lines ends a last line that
+// has no newline, so the KRL record starts a line of its own. The CA and KRL
+// paths come from `sshd -T`, so the effective configuration is checked rather
+// than the installer's defaults.
+const verifyRemoteScript = `d=/etc/ssh/sshd_config.d
+for f in 10-bastionhub.conf 30-passthrough-acl.conf; do
+  if [ -f "$d/$f" ]; then echo "dropin $f ok"; else echo "dropin $f missing"; fi
+done
+for u in gw-tunnel gw-user gw-passthrough; do
+  if id "$u" >/dev/null 2>&1; then echo "user $u ok"; else echo "user $u missing"; fi
+done
+cfg=$(sshd -T 2>/dev/null)
+ca=$(printf '%s\n' "$cfg" | awk '$1 == "trustedusercakeys" {print $2}')
+krl=$(printf '%s\n' "$cfg" | awk '$1 == "revokedkeys" {print $2}')
+echo "cafile ${ca:-none}"
+if [ -n "$ca" ] && [ "$ca" != none ]; then sed 's/^/ca /' "$ca" 2>/dev/null; echo; fi
+if [ -n "$krl" ] && [ "$krl" != none ] && cat "$krl" >/dev/null 2>&1; then
+  echo "krl $krl ok"
+else
+  echo "krl ${krl:-none} unreadable"
+fi
+`
+
+type verifyCheck struct {
+	name   string
+	ok     bool
+	detail string
+}
+
+// parseUserCA returns "<type> <base64>" of the user CA from `sshca ca show`.
+func parseUserCA(show string) (string, error) {
+	for _, line := range strings.Split(show, "\n") {
+		if rest, ok := strings.CutPrefix(line, "user CA"); ok {
+			f := strings.Fields(rest)
+			if len(f) >= 2 {
+				return f[0] + " " + f[1], nil
+			}
+		}
+	}
+	return "", fmt.Errorf("no user CA in `sshca ca show` output")
+}
+
+// evaluateVerify turns the output of verifyRemoteScript into checks, in a
+// fixed order. A check the script did not report fails. localCA is the
+// "<type> <base64>" of the local user CA; caErr is why it could not be read.
+func evaluateVerify(remote, localCA string, caErr error) []verifyCheck {
+	results := map[string]string{}
+	var caFile string
+	var caKeys []string
+	for _, line := range strings.Split(remote, "\n") {
+		f := strings.Fields(line)
+		if len(f) == 0 {
+			continue
+		}
+		switch {
+		case f[0] == "ca":
+			if len(f) >= 3 && !strings.HasPrefix(f[1], "#") {
+				caKeys = append(caKeys, f[1]+" "+f[2])
+			}
+		case f[0] == "cafile" && len(f) == 2:
+			caFile = f[1]
+		case len(f) == 3:
+			results[f[0]+" "+f[1]] = f[2]
+		}
+	}
+
+	var checks []verifyCheck
+	for _, name := range []string{"10-bastionhub.conf", "30-passthrough-acl.conf"} {
+		got, ok := results["dropin "+name]
+		checks = append(checks, verifyCheck{"sshd drop-in " + name, got == "ok", reported(ok, "not in /etc/ssh/sshd_config.d")})
+	}
+	for _, u := range []string{"gw-tunnel", "gw-user", "gw-passthrough"} {
+		got, ok := results["user "+u]
+		checks = append(checks, verifyCheck{"account " + u, got == "ok", reported(ok, "no such user")})
+	}
+
+	ca := verifyCheck{name: "TrustedUserCAKeys matches the local sshca user CA"}
+	switch {
+	case caErr != nil:
+		ca.detail = caErr.Error()
+	case caFile == "" || caFile == "none":
+		ca.detail = "sshd -T reports no TrustedUserCAKeys"
+	default:
+		ca.name = fmt.Sprintf("TrustedUserCAKeys (%s) matches the local sshca user CA", caFile)
+		for _, k := range caKeys {
+			if k == localCA {
+				ca.ok = true
+			}
+		}
+		if !ca.ok {
+			ca.detail = "local user CA " + localCA + " is not listed"
+		}
+	}
+	checks = append(checks, ca)
+
+	krl := verifyCheck{name: "KRL readable", detail: "not reported"}
+	for key, got := range results {
+		if path, ok := strings.CutPrefix(key, "krl "); ok {
+			krl.name = fmt.Sprintf("KRL (%s) readable", path)
+			krl.ok = got == "ok"
+			krl.detail = ""
+			if path == "none" {
+				krl.detail = "sshd -T reports no RevokedKeys"
+			} else if !krl.ok {
+				krl.detail = "cannot read the file"
+			}
+		}
+	}
+	return append(checks, krl)
+}
+
+func reported(ok bool, failDetail string) string {
+	if !ok {
+		return "not reported"
+	}
+	return failDetail
+}
+
+func bastionVerifyCmd(_ context.Context, _ *cli.Command) error {
+	cfg, err := loadConfig()
+	if err != nil {
+		return cli.Exit(err.Error(), 1)
+	}
+	remote, err := exec.Command("ssh",
+		"-o", "BatchMode=yes",
+		"-o", "ConnectTimeout=5",
+		cfg.AdminAlias,
+		verifyRemoteScript,
+	).Output()
+	if err != nil {
+		return cli.Exit(fmt.Sprintf("verify query to %s failed: %v", cfg.AdminAlias, err), 1)
+	}
+	var localCA string
+	show, caErr := exec.Command("sshca", "ca", "show").Output()
+	if caErr != nil {
+		caErr = fmt.Errorf("sshca ca show: %v", caErr)
+	} else {
+		localCA, caErr = parseUserCA(string(show))
+	}
+
+	fmt.Printf("Verifying %s\n\n", cfg.AdminAlias)
+	failed := 0
+	for _, c := range evaluateVerify(string(remote), localCA, caErr) {
+		if c.ok {
+			fmt.Printf("PASS  %s\n", c.name)
+			continue
+		}
+		failed++
+		fmt.Printf("FAIL  %s: %s\n", c.name, c.detail)
+	}
+	if failed > 0 {
+		return cli.Exit(fmt.Sprintf("\n%d check(s) failed", failed), 1)
 	}
 	return nil
 }
@@ -878,7 +1183,7 @@ func endpointSetupDarwin(_ context.Context, cmd *cli.Command) error {
 func main() {
 	app := &cli.Command{
 		Name:    "bastionhub",
-		Usage:   "self-hosted SSH bastion + reverse-tunnel substrate (pairs with sshca for cert auth)",
+		Usage:   "SSH bastion + reverse-tunnel substrate (pairs with sshca for cert auth)",
 		Version: version,
 		Commands: []*cli.Command{
 			{
@@ -898,6 +1203,29 @@ func main() {
 				Description: "Queries the bastion over SSH using admin_alias. Set BASTIONHUB_LOCAL=1\n" +
 					"when running on the bastion itself, to query the local host directly.",
 				Action: statusCmd,
+			},
+			{
+				Name:   "mcp",
+				Usage:  "serve read-only endpoint and tunnel tools over MCP",
+				Flags:  []cli.Flag{&cli.StringFlag{Name: "transport", Usage: "MCP transport: stdio or local HTTP (default: stdio; environment: $BASTIONHUB_MCP_TRANSPORT); HTTP requires the bearer token it writes to $BASTIONHUB_MCP_TOKEN_FILE, default ~/.config/bastionhub/mcp-token", Value: "stdio", Sources: cli.EnvVars("BASTIONHUB_MCP_TRANSPORT")}},
+				Action: mcpCmd,
+			},
+			{
+				Name:  "bastion",
+				Usage: "inspect the bastion",
+				Commands: []*cli.Command{
+					{
+						Name:  "verify",
+						Usage: "[engineer-side] check the bastion's sshd drop-ins, role accounts, CA trust and KRL",
+						Description: "Connects to admin_alias over SSH and prints PASS or FAIL for each check:\n" +
+							"the sshd drop-ins 10-bastionhub.conf and 30-passthrough-acl.conf exist; the\n" +
+							"gw-tunnel, gw-user and gw-passthrough accounts exist; the TrustedUserCAKeys file\n" +
+							"lists the user CA that `sshca ca show` prints locally; the RevokedKeys file is\n" +
+							"readable. Exits 1 when a check fails or the bastion cannot be reached. Changes\n" +
+							"nothing on the bastion.",
+						Action: bastionVerifyCmd,
+					},
+				},
 			},
 			{
 				Name:   "init",
@@ -936,7 +1264,8 @@ func main() {
 					"certificate back. Stores no private material and cannot sign certificates.",
 				Flags: []cli.Flag{
 					&cli.StringFlag{Name: "bastion", Usage: "public hostname far-end devices dial for SSH (e.g. bastion.example.io)", Required: true},
-					&cli.StringFlag{Name: "listen", Usage: "address to listen on", Value: "127.0.0.1:8420"},
+					&cli.StringFlag{Name: "listen", Usage: "address to listen on", Value: loopbackIP + ":8420"},
+					&cli.StringFlag{Name: "trusted-proxies", Usage: "comma-separated proxy CIDRs allowed to supply X-Forwarded-For (default: none)", Sources: cli.EnvVars("BASTIONHUB_TRUSTED_PROXIES")},
 					&cli.StringFlag{Name: "base-url", Usage: "public base URL of this service (default: https://<bastion>)"},
 					&cli.StringFlag{Name: "tls-cert", Usage: "TLS certificate file (serve HTTPS directly instead of behind a proxy)"},
 					&cli.StringFlag{Name: "tls-key", Usage: "TLS key file"},

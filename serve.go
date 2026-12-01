@@ -31,11 +31,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -358,11 +360,72 @@ func normalizeCode(s string) string {
 // -----------------------------------------------------------------------------
 
 type server struct {
-	store      *inviteStore
-	adminToken string
-	bastion    string // public hostname the far end dials for SSH
-	baseURL    string // public base URL of this service, for the bootstrap line
-	now        func() time.Time
+	store          *inviteStore
+	trustedProxies []*net.IPNet
+	adminToken     string
+	bastion        string // public hostname the far end dials for SSH
+	baseURL        string // public base URL of this service, for the bootstrap line
+	now            func() time.Time
+	metrics        requestCounts
+}
+
+// requestCounts counts responses by route pattern and status code. The route
+// is the matched ServeMux pattern, so the label set is fixed and holds no
+// invite code, user name or address.
+type requestCounts struct {
+	mu sync.Mutex
+	n  map[[2]string]uint64
+}
+
+func (c *requestCounts) add(route string, status int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.n == nil {
+		c.n = map[[2]string]uint64{}
+	}
+	c.n[[2]string{route, strconv.Itoa(status)}]++
+}
+
+// write emits the Prometheus text exposition format, version 0.0.4.
+func (c *requestCounts) write(w io.Writer) {
+	c.mu.Lock()
+	keys := make([][2]string, 0, len(c.n))
+	vals := make(map[[2]string]uint64, len(c.n))
+	for k, v := range c.n {
+		keys = append(keys, k)
+		vals[k] = v
+	}
+	c.mu.Unlock()
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i][0] != keys[j][0] {
+			return keys[i][0] < keys[j][0]
+		}
+		return keys[i][1] < keys[j][1]
+	})
+	fmt.Fprintln(w, "# HELP bastionhub_http_requests_total HTTP responses by route pattern and status code.")
+	fmt.Fprintln(w, "# TYPE bastionhub_http_requests_total counter")
+	for _, k := range keys {
+		fmt.Fprintf(w, "bastionhub_http_requests_total{route=%q,code=%q} %d\n", k[0], k[1], vals[k])
+	}
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	if r.status == 0 {
+		r.status = code
+	}
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *statusRecorder) Write(b []byte) (int, error) {
+	if r.status == 0 {
+		r.status = http.StatusOK
+	}
+	return r.ResponseWriter.Write(b)
 }
 
 func (s *server) clock() time.Time {
@@ -393,10 +456,21 @@ func writeErr(w http.ResponseWriter, code int, msg string) {
 	writeJSON(w, code, map[string]string{"error": msg})
 }
 
-func sourceAddr(r *http.Request) string {
+func (s *server) sourceAddr(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		return r.RemoteAddr
+	}
+	peer := net.ParseIP(host)
+	for _, network := range s.trustedProxies {
+		if network.Contains(peer) {
+			forwarded := strings.Join(r.Header.Values("X-Forwarded-For"), ",")
+			client := net.ParseIP(strings.TrimSpace(forwarded[strings.LastIndex(forwarded, ",")+1:]))
+			if client != nil {
+				return client.String()
+			}
+			break
+		}
 	}
 	return host
 }
@@ -405,14 +479,16 @@ func sourceAddr(r *http.Request) string {
 // failure mode returns the same 404 and the same message: an attacker probing
 // codes must not learn whether a code exists, is expired, or is already spent.
 func (s *server) lookupForFarEnd(w http.ResponseWriter, r *http.Request, code string) *Invite {
-	addr := sourceAddr(r)
+	addr := s.sourceAddr(r)
 	if s.store.blocked(addr) {
+		w.Header().Set("Retry-After", strconv.Itoa(int(attemptWindowSize/time.Second)))
 		writeErr(w, http.StatusTooManyRequests, "too many attempts; wait and ask the operator for a fresh code")
 		return nil
 	}
 	inv := s.store.get(normalizeCode(code))
 	if inv == nil || inv.expired(s.clock()) || inv.claimed() {
 		if s.store.recordAttempt(addr) {
+			w.Header().Set("Retry-After", strconv.Itoa(int(attemptWindowSize/time.Second)))
 			writeErr(w, http.StatusTooManyRequests, "too many attempts; wait and ask the operator for a fresh code")
 			return nil
 		}
@@ -843,12 +919,48 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintln(w, "ok")
 	})
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			writeErr(w, http.StatusMethodNotAllowed, "GET or HEAD only")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		if r.Method == http.MethodGet {
+			fmt.Fprintln(w, `{"status":"ok"}`)
+		}
+	})
+	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			writeErr(w, http.StatusMethodNotAllowed, "GET or HEAD only")
+			return
+		}
+		if !s.authAdmin(r) {
+			writeErr(w, http.StatusUnauthorized, "bad or missing admin token")
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		if r.Method == http.MethodGet {
+			s.metrics.write(w)
+		}
+	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		// Deliberately terse. This service is not a website and every byte it
 		// serves to an unauthenticated stranger is surface.
 		writeErr(w, http.StatusNotFound, "no such route")
 	})
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, route := mux.Handler(r)
+		rec := &statusRecorder{ResponseWriter: w}
+		mux.ServeHTTP(rec, r)
+		if rec.status == 0 {
+			rec.status = http.StatusOK
+		}
+		s.metrics.add(route, rec.status)
+	})
 }
 
 // -----------------------------------------------------------------------------
@@ -1240,6 +1352,17 @@ func adminTokenPath() string {
 	return filepath.Join(home, ".config", "bastionhub", "admin-token")
 }
 
+// resolveAdminToken returns $BASTIONHUB_ADMIN_TOKEN when it is set and
+// non-empty, and writes no file in that case. Otherwise it loads or creates
+// the token file.
+func resolveAdminToken(path string) (tok string, fresh, fromEnv bool, err error) {
+	if v := strings.TrimSpace(os.Getenv("BASTIONHUB_ADMIN_TOKEN")); v != "" {
+		return v, false, true, nil
+	}
+	tok, fresh, err = loadOrCreateAdminToken(path)
+	return tok, fresh, false, err
+}
+
 // loadOrCreateAdminToken reads the admin token, minting one on first run.
 func loadOrCreateAdminToken(path string) (string, bool, error) {
 	data, err := os.ReadFile(path)
@@ -1264,10 +1387,29 @@ func loadOrCreateAdminToken(path string) (string, bool, error) {
 	return tok, true, nil
 }
 
+func parseTrustedProxies(value string) ([]*net.IPNet, error) {
+	var networks []*net.IPNet
+	if strings.TrimSpace(value) == "" {
+		return networks, nil
+	}
+	for _, entry := range strings.Split(value, ",") {
+		_, network, err := net.ParseCIDR(strings.TrimSpace(entry))
+		if err != nil {
+			return nil, fmt.Errorf("invalid trusted proxy CIDR %q: %w", entry, err)
+		}
+		networks = append(networks, network)
+	}
+	return networks, nil
+}
+
 func serveCmd(ctx context.Context, cmd *cli.Command) error {
 	bastion := cmd.String("bastion")
 	if bastion == "" {
 		return cli.Exit("--bastion is required: the public hostname far-end devices dial for SSH (e.g. bastion.example.io)", 1)
+	}
+	trustedProxies, err := parseTrustedProxies(cmd.String("trusted-proxies"))
+	if err != nil {
+		return cli.Exit(err.Error(), 1)
 	}
 	listen := cmd.String("listen")
 	baseURL := cmd.String("base-url")
@@ -1276,7 +1418,7 @@ func serveCmd(ctx context.Context, cmd *cli.Command) error {
 	}
 	baseURL = strings.TrimSuffix(baseURL, "/")
 
-	token, fresh, err := loadOrCreateAdminToken(adminTokenPath())
+	token, fresh, fromEnv, err := resolveAdminToken(adminTokenPath())
 	if err != nil {
 		return cli.Exit(fmt.Sprintf("admin token: %v", err), 1)
 	}
@@ -1285,7 +1427,7 @@ func serveCmd(ctx context.Context, cmd *cli.Command) error {
 		return cli.Exit(err.Error(), 1)
 	}
 
-	srv := &server{store: store, adminToken: token, bastion: bastion, baseURL: baseURL}
+	srv := &server{store: store, trustedProxies: trustedProxies, adminToken: token, bastion: bastion, baseURL: baseURL}
 
 	httpSrv := &http.Server{
 		Addr:              listen,
@@ -1302,7 +1444,10 @@ func serveCmd(ctx context.Context, cmd *cli.Command) error {
 	fmt.Printf("  bastion:    %s (what far ends dial for SSH)\n", bastion)
 	fmt.Printf("  state:      %s\n", serveStatePath())
 	fmt.Println()
-	if fresh {
+	if fromEnv {
+		fmt.Println("Admin token read from $BASTIONHUB_ADMIN_TOKEN.")
+		fmt.Println()
+	} else if fresh {
 		fmt.Println("A new admin token was generated. Put it on the operator's laptop:")
 		fmt.Printf("\n    export BASTIONHUB_ADMIN_TOKEN=%s\n\n", token)
 		fmt.Printf("It is stored at %s (0600). This is the last time it is printed in full.\n\n", adminTokenPath())

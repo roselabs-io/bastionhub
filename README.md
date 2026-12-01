@@ -1,7 +1,7 @@
 # bastionhub
 
-An SSH bastion and reverse-tunnel manager. Single Go binary, two dependencies
-(`urfave/cli/v3` and `yaml.v3`). Linux, macOS and Windows. Uses
+An SSH bastion and reverse-tunnel manager. Single Go binary using
+`urfave/cli/v3`, `yaml.v3` and the official MCP Go SDK. Linux, macOS and Windows. Uses
 [sshca](https://github.com/roselabs-io/sshca) for certificate operations.
 
 ## Overview
@@ -55,7 +55,7 @@ Download from [GitHub Releases](https://github.com/roselabs-io/bastionhub/releas
 
 ## Platform support
 
-| | Engineer-side (`list` / `status` / `ssh` / `invite` / `endpoint register/enroll/unregister`) | Endpoint-side (`endpoint install` / `setup`) | Far end via `invite` |
+| | Engineer-side (`list` / `status` / `ssh` / `invite` / `bastion verify` / `endpoint register/enroll/unregister`) | Endpoint-side (`endpoint install` / `setup`) | Far end via `invite` |
 |---|---|---|---|
 | Linux | ✓ | ✓ (systemd + apt/dnf/yum/apk) | ✓ (systemd) |
 | macOS | ✓ | ✓ (launchd + Homebrew, per-user, no sudo) | ✓ (launchd) |
@@ -134,6 +134,30 @@ Options:
 The script is idempotent; re-running preserves the admin token. The URL is
 pinned to a release tag, so the file does not change between runs.
 
+### Verifying a bastion
+
+```sh
+bastionhub bastion verify
+```
+
+Connects to `admin_alias` over SSH (`BatchMode=yes`, `ConnectTimeout=5`) and
+prints `PASS` or `FAIL` for each check. It changes nothing on the bastion.
+
+| Check | Passes when |
+|---|---|
+| sshd drop-ins | `/etc/ssh/sshd_config.d/10-bastionhub.conf` and `30-passthrough-acl.conf` exist, one check each |
+| Role accounts | `gw-tunnel`, `gw-user` and `gw-passthrough` exist, one check each |
+| CA trust | the `TrustedUserCAKeys` file reported by `sshd -T` lists the user CA that `sshca ca show` prints on this machine (`$SSHCA_CA_DIR`, default `./ca`) |
+| KRL | the `RevokedKeys` file reported by `sshd -T` is readable |
+
+Exit code 0 when every check passes; 1 when a check fails, the bastion cannot
+be reached, or `endpoints.yaml` is missing.
+
+`sshd -T` and the KRL need root, so `admin_alias` must log in as root.
+`install.sh` does not install `30-passthrough-acl.conf`, so that check fails on
+a bastion set up by the installer alone until Step 2 of
+[`deploy/bastion/README.md`](deploy/bastion/README.md) is done.
+
 ## Enrollment
 
 `bastionhub endpoint install` and `endpoint setup` require a shell on the
@@ -146,7 +170,7 @@ a signed certificate back. It stores no private material and cannot sign.
 
 ```sh
 # On the bastion:
-bastionhub serve --bastion bastion.example.io --listen 127.0.0.1:8420
+bastionhub serve --bastion bastion.example.io --listen localhost:8420
 # Prints an admin token on first run.
 
 # On the machine holding the CA:
@@ -205,7 +229,7 @@ Use `sshca cert revoke` to end it before expiry.
 
 ### serve
 
-`serve` binds `127.0.0.1:8420` by default and expects TLS termination in front
+`serve` binds the IPv4 loopback address, port 8420, by default and expects TLS termination in front
 of it. `--tls-cert` and `--tls-key` serve HTTPS directly instead.
 
 `bastionhub status` queries the bastion over SSH using `admin_alias`. Set
@@ -216,8 +240,9 @@ processes inherit it, which is how `sshboard` works when deployed there.
 | Flag | Default |
 |---|---|
 | `--bastion <host>` | required — the hostname far ends dial for SSH |
-| `--listen <addr>` | `127.0.0.1:8420` |
+| `--listen <addr>` | IPv4 loopback address, port 8420 |
 | `--base-url <url>` | `https://<bastion>` |
+| `--trusted-proxies <CIDRs>` / `$BASTIONHUB_TRUSTED_PROXIES` | empty — no proxies trusted |
 | `--tls-cert`, `--tls-key` | unset |
 
 When an invite is claimed, `serve` records the endpoint in its own
@@ -228,12 +253,51 @@ from what it actually enrolled rather than a copy of the operator's file.
 State is written to `~/.config/bastionhub/invites.json`
 (`$BASTIONHUB_SERVE_STATE`). The admin token is generated on first run and
 stored at `~/.config/bastionhub/admin-token`
-(`$BASTIONHUB_ADMIN_TOKEN_FILE`), mode 0600.
+(`$BASTIONHUB_ADMIN_TOKEN_FILE`), mode 0600. When `$BASTIONHUB_ADMIN_TOKEN` is
+set and non-empty, `serve` uses it instead: no token file is read or written
+and the token is not printed.
 
 Invite codes are 8 characters drawn from a 31-symbol alphabet excluding `0`,
 `O`, `1`, `I` and `L`. They are single-use and expire after `--ttl` (default 30
 minutes). Unknown, expired, spent and revoked codes return identical responses.
 Repeated failed lookups from one address are rate-limited.
+
+#### Invite attempt limits behind a proxy
+
+`--trusted-proxies` accepts comma-separated IPv4 or IPv6 CIDRs. The flag
+overrides `BASTIONHUB_TRUSTED_PROXIES`. Invalid entries stop startup.
+The default empty list keys failed invite lookups on the connection's source
+address and ignores `X-Forwarded-For`.
+
+For a connection from a trusted CIDR, `serve` uses the rightmost IP address in
+`X-Forwarded-For`, including across repeated header fields. Earlier entries
+are ignored. A missing or invalid rightmost address falls back to the
+connection's source address. Proxies in the list must set or append the
+connecting client's IP as the last entry.
+
+For example, with a reverse proxy on a private network that sets `X-Forwarded-For`, set
+`BASTIONHUB_TRUSTED_PROXIES=<network CIDR>` or pass `--trusted-proxies <network CIDR>`. Every peer in a configured CIDR is trusted;
+restrict it to proxy addresses or a network reserved for trusted proxies.
+
+Blocked invite lookups return `429` with `Retry-After: 1800` (seconds), a
+conservative wait covering the full 30-minute attempt window.
+
+## MCP server
+
+`bastionhub mcp` serves the read-only MCP tools `list_endpoints` and
+`get_tunnel_status`. It uses stdio by default. `--transport http` serves
+Streamable HTTP at `http://localhost:8421/mcp`; each request carries the
+bearer token the server writes at start to `~/.config/bastionhub/mcp-token`
+(`$BASTIONHUB_MCP_TOKEN_FILE`, mode 0600, deleted at stop), and requests with a
+disallowed `Origin` are rejected. Tunnel status queries the configured bastion over SSH,
+or the local host when `BASTIONHUB_LOCAL=1`. The MCP server does not issue
+access, invites or certificates. See [docs/mcp.md](docs/mcp.md).
+
+## Releases
+
+A `v*` tag builds the six platforms, publishes archives and `checksums.txt` on a GitHub
+Release, and marks a tag containing `-` as a prerelease. Release notes are in
+[CHANGELOG.md](CHANGELOG.md).
 
 ## Stability promises
 
@@ -242,7 +306,7 @@ Pre-1.0: minor releases may break things. Breaking changes will be called out in
 Post-1.0: [SemVer](https://semver.org/). Three surfaces are versioned:
 
 - **CLI grammar** — subcommand names, flag names, exit codes
-- **`endpoints.yaml` schema** — fields documented in [CLAUDE.md](CLAUDE.md) "Contract surface"
+- **`endpoints.yaml` schema** — `bastion_alias`, `admin_alias` and, per endpoint, `port`, `user`, `identity`, `description`; unknown keys are tolerated
 - **Deploy artifact identifiers** — `bastionhub-tunnel.service` (systemd unit), `com.roselabs.bastionhub-tunnel` (launchd label), `10-bastionhub.conf` / `30-passthrough-acl.conf` (sshd drop-ins)
 - **`serve` HTTP surface** — the far-end routes (`/j/<code>`, `/e/<code>/pubkey`, `/e/<code>/cert`) are the contract a bootstrap script in the wild depends on. The `/api/` routes are operator-facing and move with the CLI.
 
@@ -254,3 +318,7 @@ Post-1.0: [SemVer](https://semver.org/). Three surfaces are versioned:
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## Contributing
+
+Pull requests are not accepted. Bug reports are welcome as issues. See [CONTRIBUTING.md](CONTRIBUTING.md).

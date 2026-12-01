@@ -4,11 +4,31 @@ All notable changes to `bastionhub` will be documented in this file.
 
 Format roughly follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning is [SemVer](https://semver.org/) once we reach v1.0; until then, breaking changes can land in minor releases — see "Stability promises" in [README.md](README.md).
 
+## [Unreleased]
+
+### Changed
+
+- `deploy/bastion/10-bastionhub.conf` holds the placeholder `@PERMIT_OPEN@` in place of the `PermitOpen` list. The manual procedure in `deploy/bastion/README.md` fills it in before copying the file; `deploy/install.sh` is unchanged in what it writes.
+- `deploy/bastion/principal-acl` and the passthrough example in `deploy/bastion/README.md` name `localhost` instead of the loopback address.
+
+### Added
+
+- `bastionhub mcp` — read-only MCP tools `list_endpoints` and `get_tunnel_status`, over stdio by default or Streamable HTTP bound to the IPv4 loopback address, port 8421 with Origin protection and a bearer token the server writes at start to `~/.config/bastionhub/mcp-token` (`BASTIONHUB_MCP_TOKEN_FILE`, mode 0600) and deletes at stop. See [docs/mcp.md](docs/mcp.md).
+- `bastionhub serve` answers `GET` and `HEAD /health` with 200 and `{"status":"ok"}` (`HEAD` without a body); no authentication. `/healthz` is still served.
+- `bastionhub serve` answers `GET` and `HEAD /metrics` in the Prometheus text format (0.0.4), with the admin token as a bearer token. The one metric is `bastionhub_http_requests_total{route,code}`, counted per matched route pattern since the process started; it holds no invite codes, user names or addresses.
+- `bastionhub serve` reads the admin token from `BASTIONHUB_ADMIN_TOKEN` when it is set and non-empty; no token file is read or written in that case. Otherwise it uses the token file as before.
+- `bastionhub serve --trusted-proxies` (`BASTIONHUB_TRUSTED_PROXIES`): comma-separated proxy CIDRs, empty by default. Failed invite lookups use the rightmost `X-Forwarded-For` address only for trusted peers. Blocked lookups include `Retry-After: 1800`.
+- `bastionhub bastion verify` — checks the bastion over SSH (`admin_alias`) and prints PASS or FAIL per check: the `10-bastionhub.conf` and `30-passthrough-acl.conf` drop-ins exist; the `gw-tunnel`, `gw-user` and `gw-passthrough` accounts exist; the `TrustedUserCAKeys` file lists the local `sshca` user CA; the `RevokedKeys` KRL is readable. Exits 1 when a check fails.
+
+### Security
+
+- Builds use Go 1.26.10 (the `go` directive of `go.mod`), which fixes the standard-library vulnerabilities in `crypto/tls`, `crypto/x509`, `encoding/asn1`, `net`, `net/http`, `net/textproto`, `net/url` and `os` that `govulncheck` reports as reachable under Go 1.25.5.
+
 ## [0.2.0] — 2026-08-23
 
 ### Added — enrollment for machines you don't control
 
-- `bastionhub serve` — the invite/relay service, runs on the bastion VPS. Mints single-use invite codes with a TTL and a scope, serves a bootstrap script at `/j/<code>`, and relays a public key to the operator and a signed certificate back. **Holds no CA and signs nothing:** it is a rendezvous point, not a signing authority. Flags: `--bastion` (required), `--listen` (default `127.0.0.1:8420`), `--base-url`, `--tls-cert`/`--tls-key`. Admin token is generated on first run and stored 0600 at `~/.config/bastionhub/admin-token` (`$BASTIONHUB_ADMIN_TOKEN_FILE`); invite state lives at `~/.config/bastionhub/invites.json` (`$BASTIONHUB_SERVE_STATE`).
+- `bastionhub serve` — the invite/relay service, runs on the bastion VPS. Mints single-use invite codes with a TTL and a scope, serves a bootstrap script at `/j/<code>`, and relays a public key to the operator and a signed certificate back. **Holds no CA and signs nothing:** it is a rendezvous point, not a signing authority. Flags: `--bastion` (required), `--listen` (default: the IPv4 loopback address, port 8420), `--base-url`, `--tls-cert`/`--tls-key`. Admin token is generated on first run and stored 0600 at `~/.config/bastionhub/admin-token` (`$BASTIONHUB_ADMIN_TOKEN_FILE`); invite state lives at `~/.config/bastionhub/invites.json` (`$BASTIONHUB_SERVE_STATE`).
 - `bastionhub invite <name>` — operator-side. Mints an invite, prints the one-line command to read to whoever is on site, waits for their public key, shows its fingerprint for out-of-band confirmation, signs locally via `sshca cert sign`, sends the certificate back, and registers the endpoint. Flags: `--url`/`$BASTIONHUB_SERVE_URL`, `--admin-token`/`$BASTIONHUB_ADMIN_TOKEN`, `--shape`, `--port`, `--principal`, `--valid`, `--ttl`, `--user`, `--identity`, `--description`, `--ca-dir`, `--yes`.
 - Bootstrap scripts for sh and PowerShell, served per-invite. They require only `ssh`, `ssh-keygen` and `curl`/`iwr` — nothing to install, no admin rights. `--shape device` installs a systemd unit, launchd agent, or scheduled task around plain `ssh` (`ServerAliveInterval` replaces autossh's dead-peer detection). `--shape session` runs in the foreground and removes its key directory on exit.
 - Windows is now supported as a far end via `invite`, though not via `endpoint install/setup`. The scheduled-task path avoids the NSSM + autossh-on-Windows problem that kept it out of scope before. **The PowerShell path has not yet been run on a real Windows machine.**
@@ -31,7 +51,7 @@ Format roughly follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [0.1.0] — 2026-05-29
 
-Initial release. Self-hosted SSH bastion + reverse-tunnel substrate. Pairs with [sshca](https://github.com/roselabs-io/sshca) for cert auth.
+Initial release. SSH bastion + reverse-tunnel substrate. Pairs with [sshca](https://github.com/roselabs-io/sshca) for cert auth.
 
 ### Added — Engineer-side commands
 

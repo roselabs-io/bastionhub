@@ -1,69 +1,72 @@
-# CI — build + vet + test on every push to main and every PR.
-#
-# Matrix covers the 6 release targets per docs/reference/contracts.md.
-# Each cell vets + builds for that specific GOOS/GOARCH combo so
-# platform-specific build failures (syscall.* divergence, etc.) get
-# caught at PR time rather than at release time. This matters here:
-# bastionhub has Linux-only (endpointInstallLinux + endpointSetupLinux)
-# and Darwin-only (endpointInstallDarwin + endpointSetupDarwin) code
-# paths that the dispatcher selects via runtime.GOOS, plus a
-# cross-platform ssh path (the syscall.Exec → exec.Command refactor).
-#
-# Tagged release pipeline (attaching binaries to a GitHub Release) is
-# a follow-up — add a `release.yml` workflow triggered on `v*` tag push.
-
 name: CI
 
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
-  build:
-    name: build & vet (${{ matrix.goos }}/${{ matrix.goarch }})
+  check:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - goos: linux
-            goarch: amd64
-          - goos: linux
-            goarch: arm64
-          - goos: darwin
-            goarch: amd64
-          - goos: darwin
-            goarch: arm64
-          - goos: windows
-            goarch: amd64
-            ext: .exe
-          - goos: windows
-            goarch: arm64
-            ext: .exe
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache: true
-
+      - name: gofmt
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then echo "$unformatted" >&2; exit 1; fi
       - name: go vet
-        env:
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
-        run: go vet ./...
-
-      - name: go build
-        env:
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
-          CGO_ENABLED: '0'
-        run: go build -o /tmp/bastionhub${{ matrix.ext }} .
-
+        run: |
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            GOOS="${target%/*}" GOARCH="${target#*/}" go vet ./...
+          done
       - name: go test
-        # Runs in the host environment (Linux amd64). When per-platform
-        # tests become valuable, split into a separate job matrix.
-        if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
         run: go test ./...
+      - name: go build
+        run: |
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            CGO_ENABLED=0 GOOS="${target%/*}" GOARCH="${target#*/}" go build -trimpath -o /dev/null .
+          done
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build and archive
+        run: |
+          mkdir dist
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            goos="${target%/*}"; goarch="${target#*/}"
+            ext=""; [ "$goos" = windows ] && ext=".exe"
+            work="$(mktemp -d)"
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath \
+              -ldflags "-s -w -X main.version=${TAG}" -o "$work/bastionhub${ext}" .
+            base="bastionhub-${TAG}-${goos}-${goarch}"
+            if [ "$goos" = windows ]; then
+              (cd "$work" && zip -q "$GITHUB_WORKSPACE/dist/${base}.zip" "bastionhub${ext}")
+            else
+              tar -C "$work" -czf "dist/${base}.tar.gz" bastionhub
+            fi
+          done
+          (cd dist && sha256sum bastionhub-*.tar.gz bastionhub-*.zip > checksums.txt)
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          prerelease: ${{ contains(env.TAG, '-') }}

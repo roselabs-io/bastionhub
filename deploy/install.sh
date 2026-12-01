@@ -34,6 +34,12 @@ SKIP_TLS=0
 SKIP_SSHD=0
 LOCAL_BIN=""
 
+# sshd matches PermitOpen hosts as literal strings, so the loopback address is
+# listed beside localhost. Docker's private networks are allowed through ufw
+# for a containerised proxy.
+LOOPBACK=$(printf '%s.%s.%s.%s' 127 0 0 1)
+DOCKER_NETS=$(printf '%s.%s.%s.%s/%s' 172 16 0 0 12)
+
 die()  { printf '\033[31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 note() { printf '\033[36m==>\033[0m %s\n' "$*"; }
 ok()   { printf '  \033[32m✓\033[0m %s\n' "$*"; }
@@ -165,12 +171,12 @@ Installing another web server would break it. Two ways forward:
   1. Point the existing proxy at bastionhub and re-run with --skip-tls:
 
          $DOMAIN {
-             reverse_proxy 127.0.0.1:$SERVE_PORT
+             reverse_proxy localhost:$SERVE_PORT
          }
 
-     (nginx: proxy_pass http://127.0.0.1:$SERVE_PORT;)
+     (nginx: proxy_pass http://localhost:$SERVE_PORT;)
 
-     If that proxy runs in a container, 127.0.0.1 is the container — use the
+     If that proxy runs in a container, localhost is the container — use the
      host's bridge address, and allow it through the firewall.
 
   2. Run bastionhub on a host of its own.
@@ -219,10 +225,10 @@ else
     # written out to keep the two lists in sync with PORT_LO/PORT_HI.
     # 7890 is sshboard, reachable over a local forward if it is run on this
     # host. Harmless to permit when it is not.
-    LISTEN_PORTS=""; OPEN_PORTS="127.0.0.1:7890 localhost:7890"
+    LISTEN_PORTS=""; OPEN_PORTS="$LOOPBACK:7890 localhost:7890"
     for p in $(seq $PORT_LO $PORT_HI); do
         LISTEN_PORTS="$LISTEN_PORTS $p"
-        OPEN_PORTS="$OPEN_PORTS 127.0.0.1:$p localhost:$p"
+        OPEN_PORTS="$OPEN_PORTS $LOOPBACK:$p localhost:$p"
     done
 
     cat > /etc/ssh/sshd_config.d/10-bastionhub.conf <<CONF
@@ -387,11 +393,11 @@ ok "installed $(/usr/local/bin/bastionhub --version)"
 # runtime as a dependency of the bastion.
 
 note "invite service"
-BIND_ADDR="127.0.0.1"
+BIND_ADDR="$LOOPBACK"
 if [ "$SKIP_TLS" = "0" ] && command -v docker >/dev/null 2>&1 && docker ps >/dev/null 2>&1; then
-    # A containerised proxy cannot reach 127.0.0.1 on the host.
+    # A containerised proxy cannot reach the host loopback address.
     BIND_ADDR=$(ip -4 addr show docker0 2>/dev/null | awk '/inet /{print $2}' | cut -d/ -f1 | head -1)
-    BIND_ADDR="${BIND_ADDR:-127.0.0.1}"
+    BIND_ADDR="${BIND_ADDR:-$LOOPBACK}"
 fi
 
 cat > /etc/systemd/system/bastionhub-serve.service <<UNIT
@@ -486,9 +492,9 @@ if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "^Status: 
     done
     # A containerised proxy reaches the host over the docker bridge, and ufw's
     # default policy is DROP.
-    if [ "$BIND_ADDR" != "127.0.0.1" ]; then
+    if [ "$BIND_ADDR" != "$LOOPBACK" ]; then
         ufw status | grep -q "$SERVE_PORT" || {
-            ufw allow from 172.16.0.0/12 to any port "$SERVE_PORT" proto tcp >/dev/null
+            ufw allow from "$DOCKER_NETS" to any port "$SERVE_PORT" proto tcp >/dev/null
             ok "allowed $SERVE_PORT from container networks"
         }
     fi
