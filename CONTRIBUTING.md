@@ -5,3 +5,7 @@ Rose Labs maintains this tool for its own use. You are welcome to fork it and ch
 Pull requests are not accepted and are closed without review.
 
 Bug reports are welcome as issues. They are read; a fix is not promised.
+
+## Local checks
+
+`just audit` installs `govulncheck` and runs `govulncheck ./...` against the Go module dependencies. It needs the network.
