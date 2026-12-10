@@ -1,0 +1,7 @@
+# OSV-Scanner configuration, read by `just audit` (`--config osv-scanner.toml`).
+# An accepted advisory is an entry of this form, with a reason and an `ignoreUntil` at most 90 days ahead:
+#
+# [[IgnoredVulns]]
+# id = "GHSA-xxxx-xxxx-xxxx"
+# ignoreUntil = 2027-02-25
+# reason = "No released fix; the vulnerable function is not called by the project"

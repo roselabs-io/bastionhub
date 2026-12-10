@@ -1,0 +1,33 @@
+# Audit — known vulnerabilities in the Go module dependencies.
+#
+# Needs the network, so it is outside the deterministic gate (`bastionhub-ci.yml`). It runs `just audit`
+# on a pull request that changes a lock file or `osv-scanner.toml`, weekly, and on demand. Every job runs
+# on GitHub-hosted `ubuntu-latest`: the repository is public.
+
+name: Audit
+
+on:
+  pull_request:
+    paths:
+      - go.mod
+      - go.sum
+      - osv-scanner.toml
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install just
+        uses: extractions/setup-just@v4
+
+      - name: Audit
+        run: just audit

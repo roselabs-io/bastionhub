@@ -24,6 +24,7 @@ systemd unit `bastionhub-serve.service`.
 | `.github/workflows/ci.yml` | `go vet` and `go build` for six targets, `go test` on linux/amd64 |
 | `.github/workflows/release.yml` | on a `v*` tag: builds six targets, archives, `checksums.txt`, a GitHub Release |
 | `.github/workflows/bastionhub-ci.yml` | `validate` (PR metadata) and `gate` (`just gate`) |
+| `.github/workflows/audit.yml` | `just audit` on a pull request that changes `go.mod`, `go.sum` or `osv-scanner.toml`, weekly and on demand |
 | `.github/workflows/bastionhub-pm.yml` | the issue and board sync of Governor |
 | `pipeline.yaml` | the Governor dispatcher's config for this repository |
 | `tools/local_preflight.py` | the local check the dispatcher runs: `just check`, then `just gate` |
@@ -41,13 +42,14 @@ A merge into `main` deploys nothing. A release is a `v*` tag; the Homebrew formu
 | `just gate` | `check`, `test`, `build`; the deterministic gate CI runs |
 | `just fix` | `gofmt -w .` |
 | `just ff` | switches to `main` and fast-forwards it from `origin`; refuses local changes or a diverged `main` |
-| `just audit` | not defined on `main`; bastionhub#2 adds it |
+| `just audit` | OSV-Scanner 2.7.1 over the module's `go.mod` against the OSV database; needs the network, so it is not part of the gate |
 
 `up`, `down` and `logs` are not applicable (`checks.recipes.not_applicable` of `pipeline.yaml`):
 there is no local stack. `just` and Go are required.
 
 `just gate` runs the checks of `ci.yml` plus the format check; `ci.yml` runs `go test` on
-linux/amd64 only, the gate on the host. The gate does not scan for secrets (bastionhub#2).
+linux/amd64 only, the gate on the host. The gate does not scan for secrets (bastionhub#2) and does not
+run the dependency audit: `audit.yml` runs `just audit` outside it.
 
 ## CI
 
