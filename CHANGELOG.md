@@ -22,7 +22,7 @@ Format roughly follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
-- Builds use Go 1.26.10 (the `go` directive of `go.mod`), which fixes the standard-library vulnerabilities in `crypto/tls`, `crypto/x509`, `encoding/asn1`, `net`, `net/http`, `net/textproto`, `net/url` and `os` that `govulncheck` reports as reachable under Go 1.25.5.
+- Builds use Go 1.26.12 (the `go` directive of `go.mod`). This fixes the standard-library vulnerabilities `govulncheck` reports as reachable: the `crypto/tls`, `crypto/x509`, `encoding/asn1`, `net`, `net/http`, `net/textproto`, `net/url` and `os` ones under Go 1.25.5, and the `net/http` `MaxBytesReader` header race under Go 1.26.10 (GO-2026-6859, CVE-2026-97054).
 
 ## [0.2.0] — 2026-08-23
 
