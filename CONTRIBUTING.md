@@ -8,4 +8,4 @@ Bug reports are welcome as issues. They are read; a fix is not promised.
 
 ## Local checks
 
-`just audit` installs `govulncheck` and runs `govulncheck ./...` against the Go module dependencies. It needs the network.
+`just audit` runs OSV-Scanner over the Go module dependencies. When OSV-Scanner 2.7.1 is not on the `PATH`, the recipe downloads the release for the platform and checks its SHA-256 before running it. It needs the network.

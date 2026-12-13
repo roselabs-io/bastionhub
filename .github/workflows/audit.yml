@@ -2,8 +2,13 @@ name: Audit
 
 on:
   pull_request:
+    paths:
+      - go.mod
+      - go.sum
+      - osv-scanner.toml
   schedule:
     - cron: '0 6 * * 1'
+  workflow_dispatch:
 
 permissions:
   contents: read
