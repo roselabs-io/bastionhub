@@ -1,0 +1,26 @@
+name: Audit
+
+on:
+  pull_request:
+    paths:
+      - go.mod
+      - go.sum
+      - osv-scanner.toml
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: extractions/setup-just@v2
+      - name: just audit
+        run: just audit

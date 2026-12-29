@@ -43,6 +43,14 @@ jobs:
     env:
       TAG: ${{ github.ref_name }}
     steps:
+      - name: Stop when the release exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "::error::the release $GITHUB_REF_NAME exists; its files are not replaced"
+            exit 1
+          fi
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:

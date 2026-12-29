@@ -1,0 +1,12 @@
+# OSV-Scanner configuration, read by `just audit`
+# (osv-scanner scan source --recursive --config osv-scanner.toml .).
+#
+# An advisory that stays accepted is an [[IgnoredVulns]] entry with an `id`, a
+# `reason` and an `ignoreUntil` date at most 90 days ahead, for example:
+#
+#   [[IgnoredVulns]]
+#   id = "GHSA-xxxx-xxxx-xxxx"
+#   ignoreUntil = 2027-03-12
+#   reason = "No released fix; the vulnerable function is not called."
+#
+# An entry whose ignoreUntil has passed is reported again and fails the scan.
